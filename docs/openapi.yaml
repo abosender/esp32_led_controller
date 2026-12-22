@@ -1,0 +1,300 @@
+openapi: 3.0.3
+info:
+  title: Xlightbox Local Control API
+  version: 1.1.0
+  description: >-
+    Firmware 2.0.0+. Join the password-protected Xlightbox Wi-Fi first.
+    HTTP only; no separate API token. All connected clients can control the lights.
+    POST state atomically patches the supplied fields; omitted fields are retained.
+    No query parameters or chunked request bodies. Supply Content-Length.
+servers:
+  - url: http://192.168.4.1
+paths:
+  /api/v1/info:
+    get:
+      operationId: getDeviceInfo
+      summary: Read device identity and capabilities
+      responses:
+        '200':
+          description: Device information
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Info'}
+        '405': {$ref: '#/components/responses/MethodError'}
+  /api/v1/state:
+    get:
+      operationId: getLightState
+      summary: Read configuration, not instantaneous breathing PWM
+      responses:
+        '200': {$ref: '#/components/responses/State'}
+    post:
+      operationId: updateLightState
+      summary: Atomically update all or selected lights and the shared effect
+      description: >-
+        Duplicate pixel indices are rejected. color and pixels are mutually exclusive,
+        as are ledCount and pixels. ledCount is persisted immediately regardless of save.
+        Repeating the same configuration does not restart the effect or increase revision.
+        Last accepted update wins across clients. At most 4096 body bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Update'}
+            examples:
+              solid:
+                value: {color: '#FFAA46', brightness: 45, 'on': true, effect: {type: static}, save: now}
+              runtimeCount:
+                value: {ledCount: 30, save: now}
+              individual:
+                value:
+                  pixels: [{index: 0, color: '#FF0000'}, {index: 3, color: '#00FF00'}, {index: 29, color: '#0000FF'}]
+                  'on': true
+                  effect: {type: static}
+                  save: now
+              breathe:
+                value:
+                  effect: {type: breathe, periodMs: 4000, minPercent: 10, maxPercent: 100}
+                  brightness: 60
+                  'on': true
+                  save: now
+              stopBreathing:
+                value: {effect: {type: static}, save: now}
+              preview:
+                value: {color: '#55AAFF', save: none}
+      responses:
+        '200': {$ref: '#/components/responses/State'}
+        '400': {$ref: '#/components/responses/ArgumentError'}
+        '413': {$ref: '#/components/responses/SizeError'}
+        '415': {$ref: '#/components/responses/MediaError'}
+        '503': {$ref: '#/components/responses/StorageError'}
+    parameters: []
+  /api/v1/save:
+    post:
+      operationId: saveLightState
+      summary: Save the complete current state immediately and enable auto-save
+      description: >-
+        Empty body or {} only. To save an exact snapshot in a multi-client setup,
+        send the desired fields and save=now to /api/v1/state in a single request.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, maxProperties: 0}
+      responses:
+        '200': {$ref: '#/components/responses/State'}
+        '400': {$ref: '#/components/responses/ArgumentError'}
+        '413': {$ref: '#/components/responses/SizeError'}
+        '415': {$ref: '#/components/responses/MediaError'}
+        '503': {$ref: '#/components/responses/StorageError'}
+  /api/v1/ble/reset:
+    post:
+      operationId: resetBleBonds
+      summary: Clear all BLE bonds and restart advertising
+      description: >-
+        Recovers a stale bond: the phone keeps a bond the board no longer has, so
+        pairing stops at AuthenticationFailed and the encrypted link never completes.
+        Disconnects any connected central, deletes every stored bond, and restarts
+        advertising. LED state, ledCount, the NVS light record, the Wi-Fi AP, and
+        revision are untouched. No request body. Only POST; other methods return 405.
+      responses:
+        '200':
+          description: All bonds cleared and advertising restarted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BleReset'}
+        '405': {$ref: '#/components/responses/MethodError'}
+        '503': {$ref: '#/components/responses/BleUnavailableError'}
+components:
+  schemas:
+    Color:
+      type: string
+      pattern: '^#[0-9A-Fa-f]{6}$'
+      minLength: 7
+      maxLength: 7
+      example: '#FFAA46'
+    Pixel:
+      type: object
+      additionalProperties: false
+      required: [index, color]
+      properties:
+        index: {type: integer, minimum: 0, maximum: 71, description: 'Active range is 0..ledCount-1 and never exceeds 71; DIN is index 0 and physical order follows the strip wiring.'}
+        color: {$ref: '#/components/schemas/Color'}
+    EffectPatch:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: {type: string, enum: [static, breathe, flow]}
+        periodMs: {type: integer, minimum: 500, maximum: 60000, description: 'Full min-max-min cycle for breathe, or one comet loop for flow; omitted retains prior value, initially 4000.'}
+        minPercent: {type: integer, minimum: 0, maximum: 100, description: 'Breathe multiplier of master brightness; must be <= maxPercent. Initially 10.'}
+        maxPercent: {type: integer, minimum: 0, maximum: 100, description: 'Breathe multiplier of master brightness; must be >= minPercent. Initially 100.'}
+        tail: {type: integer, minimum: 1, maximum: 72, description: 'Flow: number of lit LEDs including the head, 1..ledCount (active count, at most 72). A stored tail above the active count is clamped to it. Initially 8.'}
+        curve: {type: string, enum: [linear, easeIn, easeOut, easeInOut, cosine], description: 'Breathe envelope or flow head easing. Initially cosine.'}
+        gamma: {type: number, minimum: 0.5, maximum: 3.0, description: 'Flow tail gamma: factor=pow(1-distance/tail,gamma). 1.0 linear, >1 darker tail. Initially 1.8; omitted retains prior value.'}
+    Effect:
+      type: object
+      additionalProperties: false
+      required: [type, periodMs, minPercent, maxPercent, tail, curve, gamma]
+      description: 'Complete effect as returned in state replies: every EffectPatch field plus the read-only phaseMs.'
+      properties:
+        type: {type: string, enum: [static, breathe, flow]}
+        periodMs: {type: integer, minimum: 500, maximum: 60000, description: 'Full min-max-min cycle for breathe, or one comet loop for flow; initially 4000.'}
+        minPercent: {type: integer, minimum: 0, maximum: 100, description: 'Breathe multiplier of master brightness; initially 10.'}
+        maxPercent: {type: integer, minimum: 0, maximum: 100, description: 'Breathe multiplier of master brightness; initially 100.'}
+        tail: {type: integer, minimum: 1, maximum: 72, description: 'Flow: number of lit LEDs including the head, 1..ledCount (active count, at most 72). Initially 8.'}
+        curve: {type: string, enum: [linear, easeIn, easeOut, easeInOut, cosine], description: 'Breathe envelope or flow head easing.'}
+        gamma: {type: number, minimum: 0.5, maximum: 3.0, description: 'Flow tail gamma; 1.0 linear, >1 darker tail. Initially 1.8.'}
+        phaseMs: {type: integer, minimum: 0, example: 1353, description: 'Current phase in ms, < periodMs; 0 for static.'}
+    Update:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      not:
+        anyOf:
+          - {required: [color, pixels]}
+          - {required: [ledCount, pixels]}
+      properties:
+        'on': {type: boolean, description: 'False turns output off without discarding colors/effect; an off-to-on transition resumes from minimum.'}
+        brightness: {type: integer, minimum: 0, maximum: 100, description: 'Omitted retains the current value; the factory default after a fresh flash or BOOT reset is 45.'}
+        color: {$ref: '#/components/schemas/Color'}
+        ledCount: {type: integer, minimum: 1, maximum: 72, description: 'Active LED count (1..72); persisted to NVS key led_count immediately regardless of save, does not repaint colors by itself, and is mutually exclusive with pixels. Omitted retains the current value.'}
+        pixels:
+          type: array
+          minItems: 1
+          maxItems: 72
+          uniqueItems: true
+          description: Partial updates; at most the active ledCount entries, indices below ledCount, and unique even if colors differ.
+          items: {$ref: '#/components/schemas/Pixel'}
+        effect: {$ref: '#/components/schemas/EffectPatch'}
+        save:
+          type: string
+          enum: [auto, now, none]
+          default: auto
+          description: >-
+            auto enables saving after about 1s of inactivity; now commits before response;
+            none disables auto-save for the current global state until a later auto/now/save request.
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: string}
+        message: {type: string}
+    Error:
+      type: object
+      required: [error, applied]
+      properties:
+        error: {$ref: '#/components/schemas/ErrorDetail'}
+        applied: {type: boolean, enum: [false]}
+    State:
+      type: object
+      additionalProperties: false
+      required: [apiVersion, revision, 'on', brightness, ledCount, pixels, effect, saved, storageOk, savePolicy, maxOutput, applied]
+      properties:
+        apiVersion: {type: integer, enum: [1]}
+        revision: {type: integer, minimum: 0, maximum: 4294967295, description: 'Changes only on configuration changes; resets on reboot and can wrap.'}
+        'on': {type: boolean}
+        brightness: {type: integer, minimum: 0, maximum: 100}
+        ledCount: {type: integer, minimum: 1, maximum: 72, description: 'Active LED count; pixels has exactly this many entries.'}
+        pixels: {type: array, minItems: 1, maxItems: 72, description: 'One entry per active LED, from index 0 to ledCount-1.', items: {$ref: '#/components/schemas/Pixel'}}
+        effect: {$ref: '#/components/schemas/Effect'}
+        saved: {type: boolean, description: Current configuration equals last successfully committed state.}
+        storageOk: {type: boolean}
+        savePolicy: {type: string, enum: [auto, none], description: 'now becomes auto after immediate save.'}
+        maxOutput: {type: integer, minimum: 0, maximum: 255, example: 128}
+        applied: {type: boolean, enum: [true]}
+        error: {$ref: '#/components/schemas/ErrorDetail'}
+    BleReset:
+      type: object
+      additionalProperties: false
+      required: [apiVersion, bleReset]
+      properties:
+        apiVersion: {type: integer, enum: [1]}
+        bleReset: {type: boolean, enum: [true], description: 'Every stored bond was deleted and advertising restarted.'}
+    Info:
+      type: object
+      required: [apiVersion, firmwareVersion, device, deviceId, ledCount, maxLedCount, maxOutput, maxRequestBytes, autoSaveMs, effects, breathe, flow]
+      properties:
+        apiVersion: {type: integer, enum: [1]}
+        firmwareVersion: {type: string, example: 2.2.5}
+        device: {type: string, enum: [Xlightbox]}
+        deviceId: {type: string, description: AP MAC address identifying this device.}
+        ledCount: {type: integer, minimum: 1, maximum: 72, description: 'Active LED count (runtime setting, factory default 30, physical maximum 72).'}
+        maxLedCount: {type: integer, enum: [72], description: 'Physical/array maximum; ledCount never exceeds it.'}
+        maxOutput: {type: integer, example: 128}
+        maxRequestBytes: {type: integer, enum: [4096]}
+        autoSaveMs: {type: integer, example: 1000}
+        bonds: {type: integer, description: 'Stored BLE bond count (added in firmware 2.2.8); -1 when the bond store could not be read. Up to 8 bonds are kept.'}
+        effects: {type: array, items: {type: string, enum: [static, breathe, flow]}}
+        transports: {type: array, items: {type: string, enum: [wifi, ble]}, description: 'Added in firmware 2.1.0; BLE uses the same light fields over GATT.'}
+        ble:
+          type: object
+          properties:
+            protocolVersion: {type: integer, enum: [1]}
+            serviceUuid: {type: string, example: '67d4c100-8c7a-4b75-9f55-23d61482a001'}
+            maxMessageBytes: {type: integer, enum: [4096]}
+            maxFrameBytes: {type: integer, enum: [512], description: 'Frame cap; preferred ATT MTU is 517, so a frame payload is at most 506 bytes.'}
+            encrypted: {type: boolean, enum: [true], description: 'Encryption is required for BLE control, not a live connection status.'}
+            maxConnections: {type: integer, enum: [1]}
+            ready: {type: boolean, description: 'Initial BLE advertising started successfully.'}
+        breathe:
+          type: object
+          required: [minPeriodMs, maxPeriodMs, synchronized]
+          properties:
+            minPeriodMs: {type: integer, enum: [500]}
+            maxPeriodMs: {type: integer, enum: [60000]}
+            synchronized: {type: boolean, enum: [true]}
+        flow:
+          type: object
+          required: [minPeriodMs, maxPeriodMs, maxTail, gamma]
+          properties:
+            minPeriodMs: {type: integer, enum: [500]}
+            maxPeriodMs: {type: integer, enum: [60000]}
+            maxTail: {type: integer, minimum: 1, maximum: 72, description: 'Equal to the active ledCount, which is the largest accepted tail (factory default 30, maximum 72).'}
+            gamma:
+              type: object
+              required: [min, max, default]
+              properties:
+                min: {type: number, enum: [0.5]}
+                max: {type: number, enum: [3.0]}
+                default: {type: number, enum: [1.8]}
+  responses:
+    State:
+      description: Current light configuration and persistence status
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/State'}
+    ArgumentError:
+      description: Invalid JSON/field/value; no configuration is applied
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    SizeError:
+      description: JSON exceeds 4096 bytes; no configuration is applied
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    MediaError:
+      description: Content-Type must be application/json
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    MethodError:
+      description: HTTP method unsupported; Allow header lists supported methods
+      headers:
+        Allow: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    BleUnavailableError:
+      description: BLE is not initialized (or the bond clear failed); nothing is changed
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    StorageError:
+      description: Output applied but immediate Flash save failed; auto-save will retry
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/State'}
+              - {type: object, required: [error]}
