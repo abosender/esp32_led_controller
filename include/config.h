@@ -10,7 +10,7 @@
 
 namespace config {
 // Bumped for the customer build; reported by /api/v1/info and the serial `?` status.
-constexpr char kFirmwareVersion[] = "2.2.8";
+constexpr char kFirmwareVersion[] = "2.2.9";
 constexpr char kSsid[] = "Xlightbox";
 constexpr char kPassword[] = XLIGHTBOX_AP_PASSWORD;
 constexpr int8_t kWifiTxPowerQuarterDbm = 34; // 8.5 dBm; use a lower RF power ceiling.
@@ -26,13 +26,14 @@ constexpr uint8_t kMaxOutput = 128; // 100% UI = 128/255 PWM; see hardware.md.
 constexpr uint32_t kAutoSaveMs = 1000;
 constexpr uint32_t kResetHoldMs = 3000;   // Restore warm yellow only.
 constexpr uint32_t kFactoryHoldMs = 8000; // Erase the whole NVS partition and reboot to defaults.
+// An OTA image boots in ESP_OTA_IMG_PENDING_VERIFY; the bootloader rolls back to the
+// other slot on the next reset unless the app calls esp_ota_mark_app_valid_cancel_rollback().
+// The board waits this long after boot (AP up and running) before confirming.
+constexpr uint32_t kOtaVerifyMs = 10000;
 // BLE connection parameters requested in onConnect (units: 1.25 ms for intervals, 10 ms for
 // the supervision timeout). A short 1.5 s supervision timeout lets the next central take the
 // single connection slot quickly after a clean terminate, but leaves little slack for
 // Wi-Fi/BLE coexistence stalls: a longer stall now drops the link instead of riding through it.
-constexpr uint16_t kConnIntervalMin = 24;  // 30 ms.
-constexpr uint16_t kConnIntervalMax = 40;  // 50 ms.
-constexpr uint16_t kConnSupervision = 150; // 150 x 10 ms = 1.5 s (was 400 = 4 s).
 // Advertising watchdog throttle: one millis() compare per loop pass, a real isAdvertising()
 // check only when this expires. Shorter than a central's retry, so a hand-off gap self-heals.
 constexpr uint32_t kAdvWatchdogMs = 250;

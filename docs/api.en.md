@@ -4,7 +4,7 @@ Firmware **2.0.0 and later** provides a JSON API whose base URL is **`http://192
 
 Machine-readable specification: [OpenAPI 3.0](openapi.yaml). Android integration: [connection, permissions, and Kotlin examples](android.md).
 
-Firmware **2.1.0 and later** also provides a [BLE GATT API](ble-api.md) that shares this page's state/Update fields, validation, and NVS settings. HTTP paths remain compatible; info adds transports and BLE capability data. The last valid update actually applied by the device takes effect, whether it comes from Wi-Fi or BLE.
+Firmware **2.1.0 and later** also provides a [BLE GATT API](ble-api.md) that shares this page's state/Update fields, validation, and NVS settings. HTTP paths remain compatible; info adds transports and BLE capability data. The last valid update actually applied by the device takes effect, whether it comes from Wi-Fi or BLE. Firmware **2.2.9 and later** provides Wi-Fi OTA (`POST /api/v1/ota`, see "Wi-Fi OTA firmware update" below).
 
 Firmware **2.2.0 and later** adds `type:"flow"` (comet flow), `tail` (number of LEDs lit at the same time, 1-N, maximum 72), and `curve` (`linear`/`easeIn`/`easeOut`/`easeInOut`/`cosine`) to `effect`; `breathe` also accepts `curve`. **From 2.2.1**, the tail decays uniformly with gamma 1.8 from the head (1.0) down to 0, `effect.gamma` can be set from 0.5 to 3.0 (default 1.8; 1.0 is linear), and the head is always the brightest. **From 2.2.2**, the customer build derives the LED count from the compiled value instead of a fixed 8 (that build had 30). **From 2.2.3** the physical maximum for the customer build is 72 LEDs (`light::kCount=72`), while the number actually lit is a **runtime setting** `ledCount` (1-72, factory default 30): it lives in NVS namespace `xlightbox` / key `led_count` (uint8), is written immediately when it changes, is read back at boot, and falls back to the factory default of 30 when missing or invalid (`config::kDefaultLedCount`). Validation ranges and messages follow the active count N: `pixels must contain 1..N entries`, `pixel index must be an integer in 0..N-1`, `tail must be an integer in 1..N`, plus `ledCount must be an integer in 1..72`. Clients on 2.0/2.1 can still send only `static`/`breathe`; omitted new fields retain their current values.
 
@@ -17,13 +17,16 @@ Firmware **2.2.0 and later** adds `type:"flow"` (comet flow), `tail` (number of 
 | POST | `/api/v1/state` | Update the specified fields in one request; unspecified fields stay unchanged |
 | POST | `/api/v1/save` | Save the complete current configuration immediately |
 | POST | `/api/v1/ble/reset` | Clear the BLE bonds and restart advertising (recover a stale pairing; from 2.2.5) |
+| POST | `/api/v1/ota` | Upload a firmware image to the other OTA slot and reboot (Wi-Fi OTA; from 2.2.9) |
 
 Fields of `GET /api/v1/info`:
 
 | Field | Meaning |
 |---|---|
 | `apiVersion` | Always `1` |
-| `firmwareVersion` | Firmware version string (this build is `2.2.8`) |
+| `firmwareVersion` | Firmware version string (this build is `2.2.9`) |
+| `ota` / `otaPartition` | Whether Wi-Fi OTA is supported (`true` from 2.2.9); label of the running partition, `app0` or `app1` (subtypes `ota_0` / `ota_1`) |
+| `otaPending` | From 2.2.9: whether this image is still waiting for confirmation (`true` right after booting from an OTA upload, until the 10 s hold passes) |
 | `device` / `deviceId` | Always `Xlightbox`; `deviceId` is the AP MAC |
 | `ledCount` / `maxLedCount` | Active count / physical maximum of 72 |
 | `maxOutput` / `maxRequestBytes` / `autoSaveMs` | Output ceiling 128, request ceiling 4096, autosave 1000 ms |
@@ -177,6 +180,53 @@ The board first disconnects any connected central, deletes all stored bonds (`bl
 
 After clearing, also "forget" the device in the phone's Bluetooth settings before pairing again, otherwise some phones keep reusing the cached OS key and keep failing. This endpoint touches only the BLE bonds and advertising: it does not change LED state, `ledCount`, the NVS light record, the Wi-Fi AP, `revision`, or any other HTTP behavior.
 
+## Wi-Fi OTA firmware update
+
+From firmware **2.2.9**, new firmware can be uploaded over the board's own `Xlightbox` AP without USB. The partition table already has two OTA slots named `app0` (subtype `ota_0`) and `app1` (subtype `ota_1`), 1.25 MB each, with `otadata`: the upload streams into the **inactive** slot, the image is verified, and only then is the boot slot switched. About 0.5 s after the success response the firmware reboots itself; afterwards `firmwareVersion` and `otaPartition` in `GET /api/v1/info` show the new version and slot.
+
+```text
+POST /api/v1/ota
+Content-Type: multipart/form-data (file field name firmware)
+```
+
+```bash
+curl -F firmware=@firmware.bin http://192.168.4.1/api/v1/ota
+```
+
+Success returns 200 with `Cache-Control: no-store`:
+
+```json
+{"apiVersion":1,"ota":true,"bytes":1019188,"reboot":true}
+```
+
+`bytes` is the number of image bytes received; `reboot=true` means a reboot is scheduled. The LED animation stops once the reboot is scheduled (no more flashing), and Wi-Fi and BLE drop briefly. The web page's "Firmware update" block uses the same endpoint.
+
+Failures never return 200:
+
+| HTTP | error.code | Meaning |
+|---|---|---|
+| 400 | `invalid_argument` | No multipart file part (`Send the image as a multipart file part`), a duplicate / upload already in progress, or an image smaller than 64 KB (`Firmware image is smaller than 65536 bytes`) |
+| 405 | `method_not_allowed` | Not POST; `Allow: POST` |
+| 422 | `ota_failed` | `Update` write or image verification failed; `message` is `Update.errorString()` |
+
+Failure shape:
+
+```json
+{"apiVersion":1,"ota":false,"error":{"code":"ota_failed","message":"..."}}
+```
+
+On failure the board does not reboot and does not switch slots; the old firmware keeps running. **Do not cut power during an update**; an interrupted upload only leaves an incomplete image in the other slot, while the current firmware remains intact and running. Access control is the same as the rest of the API — the AP password (example `12345678`) is the only gate; there is no extra token or signature check.
+
+### Rollback (from 2.2.9)
+
+The bootloader has app rollback enabled, so a freshly uploaded image boots in the **pending verify** state (`ESP_OTA_IMG_PENDING_VERIFY`):
+
+- The firmware waits until the Wi-Fi AP is up, then holds for **10 s** (`config::kOtaVerifyMs`); if it is still healthy it calls `esp_ota_mark_app_valid_cancel_rollback()` and `otaPending` turns from `true` to `false`.
+- If the new image crashes, panics or is reset during that 10 s, the bootloader **switches back to the previous slot** on the next boot (the old firmware and version return).
+- Limits: this covers only "does not reach confirmation". Once an image has confirmed itself and breaks later, there is no automatic rollback — upload the old image again or reflash over USB.
+
+The settings page shows the current `firmwareVersion` and `otaPartition` (with a "pending" marker while waiting for confirmation).
+
 ## State response
 
 GET, and a successful POST to state or save, all return the same structure:
@@ -240,6 +290,7 @@ The response returns the configuration, not the instantaneous PWM of the breathi
 | 405 | `method_not_allowed` | Wrong method; the Allow header lists the allowed methods |
 | 413 | `payload_too_large` | JSON exceeds 4096 bytes |
 | 415 | `unsupported_media_type` | Content-Type is not application/json |
+| 422 | `ota_failed` | Firmware image write or verification failed, `/api/v1/ota` only; no reboot, no slot switch |
 | 503 | `storage_failed` | Applied but the immediate save failed; returns the full state plus error, applied=true |
 | 503 | `unavailable` | BLE not initialized (or the bond clear failed), only for `/api/v1/ble/reset`; nothing is changed |
 

@@ -4,7 +4,7 @@
 
 機器可讀規格：[OpenAPI 3.0](openapi.yaml)。Android 整合：[連線、權限與 Kotlin 範例](android.md)。
 
-韌體 **2.1.0 起**同時提供 [BLE GATT API](ble-api.md)，共用本頁的 state／Update 欄位、驗證及 NVS 設定。HTTP 路徑保持相容；info 新增 transports、ble 能力資料。最後由裝置實際套用的有效更新生效，無論來自 Wi-Fi 或 BLE。
+韌體 **2.1.0 起**同時提供 [BLE GATT API](ble-api.md)，共用本頁的 state／Update 欄位、驗證及 NVS 設定。HTTP 路徑保持相容；info 新增 transports、ble 能力資料。最後由裝置實際套用的有效更新生效，無論來自 Wi-Fi 或 BLE。韌體 **2.2.9 起**提供 Wi-Fi OTA（`POST /api/v1/ota`，見下方「Wi-Fi OTA 韌體更新」）。
 
 韌體 **2.2.0 起**的 `effect` 新增 `type:"flow"`（彗星流光）、`tail`（同時亮起的 LED 數，1～N，上限 72）與 `curve`（`linear`／`easeIn`／`easeOut`／`easeInOut`／`cosine`）；`breathe` 也接受 `curve`。**2.2.1 起**尾巴以 gamma 1.8 從 head（1.0）均勻衰減到 0，`effect.gamma` 可設 0.5～3.0（預設 1.8，1.0 為線性），head 永遠最亮。**2.2.2 起**客戶版改由編譯期數量決定 LED 數，不再固定 8（該版為 30 顆）。**2.2.3 起**客戶版實體上限為 72 顆（`light::kCount=72`），實際點亮數量則是**執行期設定** `ledCount`（1～72，出廠預設 30）：保存在 NVS namespace `xlightbox`／key `led_count`（uint8），變更後立即寫入、開機讀回，缺少或無效時回到出廠預設 30（`config::kDefaultLedCount`）。驗證範圍與錯誤訊息隨目前數量 N 變動：`pixels must contain 1..N entries`、`pixel index must be an integer in 0..N-1`、`tail must be an integer in 1..N`，另外 `ledCount must be an integer in 1..72`。舊 2.0／2.1 用戶端仍可只送 `static`／`breathe`，省略的新欄位會沿用目前值。
 
@@ -17,13 +17,16 @@
 | POST | `/api/v1/state` | 一次更新指定欄位，未指定者保持不變 |
 | POST | `/api/v1/save` | 立即保存目前完整設定 |
 | POST | `/api/v1/ble/reset` | 清除 BLE bond 並重新廣播（復原失效配對；2.2.5 起） |
+| POST | `/api/v1/ota` | 上傳韌體映像到另一 OTA 分割槽並重開機（Wi-Fi OTA；2.2.9 起） |
 
 `GET /api/v1/info` 的欄位：
 
 | 欄位 | 意義 |
 |---|---|
 | `apiVersion` | 固定 `1` |
-| `firmwareVersion` | 韌體版本字串（本版為 `2.2.8`） |
+| `firmwareVersion` | 韌體版本字串（本版為 `2.2.9`） |
+| `ota`／`otaPartition` | 是否支援 Wi-Fi OTA（2.2.9 起為 `true`）；目前執行中的分割槽名稱 `app0` 或 `app1`（subtype 分別是 `ota_0`／`ota_1`） |
+| `otaPending` | 2.2.9 起：此映像是否還在「待確認」狀態（`true` 表示剛透過 OTA 啟動、尚未通過 10 秒觀察期；確認後變 `false`） |
 | `device`／`deviceId` | 固定 `Xlightbox`；`deviceId` 為 AP MAC |
 | `ledCount`／`maxLedCount` | 目前生效數量／實體上限 72 |
 | `maxOutput`／`maxRequestBytes`／`autoSaveMs` | 輸出上限 128、請求上限 4096、自動保存 1000ms |
@@ -173,6 +176,53 @@ POST /api/v1/ble/reset
 
 清 bond 後建議同時在手機系統藍牙設定「忘記」此裝置再重新配對，否則部分手機會沿用作業系統快取的舊金鑰而持續失敗。此端點只動 BLE bond 與廣播：不改 LED 狀態、`ledCount`、NVS 燈光記錄、Wi-Fi AP、`revision` 或任何其他 HTTP 行為。
 
+## Wi-Fi OTA 韌體更新
+
+韌體 **2.2.9 起**可透過板子自己的 `Xlightbox` AP 上傳新韌體，不需要 USB。分割區表本來就有兩個 OTA 槽：`app0`（subtype `ota_0`）與 `app1`（subtype `ota_1`），各 1.25 MB，搭配 `otadata`，上傳會串流寫入**目前未執行的**那個槽，映像驗證通過才切換開機槽；成功回應後約 0.5 秒由韌體自動重開機，重開後 `GET /api/v1/info` 的 `firmwareVersion` 與 `otaPartition` 會反映新版本與新槽位。
+
+```text
+POST /api/v1/ota
+Content-Type: multipart/form-data（檔案欄位名稱 firmware）
+```
+
+```bash
+curl -F firmware=@firmware.bin http://192.168.4.1/api/v1/ota
+```
+
+成功回 200 與 `Cache-Control: no-store`：
+
+```json
+{"apiVersion":1,"ota":true,"bytes":1019188,"reboot":true}
+```
+
+`bytes` 是接收到的映像 bytes 數；`reboot=true` 表示韌體已排定重開機，LED 動畫在排定時停止（不再閃動），Wi-Fi 與 BLE 會短暫中斷。設定頁「韌體更新」使用同一個端點。
+
+失敗不回 200：
+
+| HTTP | error.code | 說明 |
+|---|---|---|
+| 400 | `invalid_argument` | 沒有 multipart 檔案欄位（`Send the image as a multipart file part`）、重複上傳／已有更新進行中，或映像小於 64 KB（`Firmware image is smaller than 65536 bytes`） |
+| 405 | `method_not_allowed` | 非 POST；`Allow: POST` |
+| 422 | `ota_failed` | `Update` 寫入或映像驗證失敗；`message` 為 `Update.errorString()` |
+
+失敗回應格式：
+
+```json
+{"apiVersion":1,"ota":false,"error":{"code":"ota_failed","message":"..."}}
+```
+
+失敗時不會重開機、也不會切換開機槽，舊韌體繼續運作。**更新期間請勿斷電**；上傳中斷只會留下未完成的另一個槽，目前韌體仍完整在其槽位並照常執行。權限與其他 API 相同，只以 AP 密碼（出廠範例 `12345678`）作為唯一門檻，沒有額外 token 或簽章驗證。
+
+### 回滾（2.2.9 起）
+
+開機載入器啟用了 app rollback，所以新映像重開後會先進入 **待確認**（`ESP_OTA_IMG_PENDING_VERIFY`）：
+
+- 韌體開機後等 Wi-Fi AP 就緒，再觀察 **10 秒**（`config::kOtaVerifyMs`）；期間一切正常就呼叫 `esp_ota_mark_app_valid_cancel_rollback()` 確認、`otaPending` 由 `true` 變 `false`。
+- 若新映像在這 10 秒內 crash／panic／被重開機（未確認），開機載入器會在下一次啟動時**自動切回上一槽**（舊韌體），`otaPartition` 回到舊值、`firmwareVersion` 回到舊版。
+- 限制：這只涵蓋「開不完就重開」的情況——如果新韌體能開機、10 秒後自己確認了，但之後才出問題（例如某個功能壞掉），仍然不會自動回滾，需要手動重新 OTA 或 USB 燒錄。已確認後再想回去，只能重新上傳舊映像。
+
+設定頁上會顯示目前的 `firmwareVersion` 與 `otaPartition`，待確認期間標示「（待確認）」。
+
 ## 狀態回應
 
 GET 或成功 POST state／save 回傳相同結構：
@@ -236,6 +286,7 @@ GET 或成功 POST state／save 回傳相同結構：
 | 405 | `method_not_allowed` | Method 錯誤，Allow header 列出允許方法 |
 | 413 | `payload_too_large` | JSON 超過 4096 bytes |
 | 415 | `unsupported_media_type` | Content-Type 不是 application/json |
+| 422 | `ota_failed` | 韌體映像寫入或驗證失敗，僅 `/api/v1/ota`；不重開機、不切換開機槽 |
 | 503 | `storage_failed` | 已套用但立即保存失敗；回完整 state + error，applied=true |
 | 503 | `unavailable` | BLE 未初始化（或清 bond 失敗），`/api/v1/ble/reset` 專用；不改任何設定 |
 

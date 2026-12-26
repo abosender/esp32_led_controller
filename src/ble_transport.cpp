@@ -43,12 +43,17 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     xQueueReset(inbox); // Never let stale fragments consume a new session's queue.
     secure = false; subscribed = false; mtu = 23; acknowledgment = 0;
     handle = info.getConnHandle(); ++epoch;
-    s->updateConnParams(info.getConnHandle(), config::kConnIntervalMin, config::kConnIntervalMax, 0,
-                        config::kConnSupervision);
+    Serial.printf("BLE connect handle=%u bonded=%d\n", unsigned(handle.load()), int(info.isBonded()));
+    // Do NOT request our own connection parameters here. With updateConnParams() the
+    // Ubuntu/BlueZ 5.72 host finished pairing and GATT discovery and then went silent
+    // until the supervision timeout killed the link (reason 0x208); the same board
+    // worked with phones and with BlueZ 5.64. Leaving the interval and supervision to
+    // the central gives a stable link on every host we tried.
     NimBLEDevice::startSecurity(info.getConnHandle());
   }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
     // State reset only: no NVS, no delays, no tasks inside this callback.
+    Serial.printf("BLE disconnect reason=0x%02x\n", unsigned(reason));
     secure = false; subscribed = false; handle = BLE_HS_CONN_HANDLE_NONE; ++epoch;
     // Restart explicitly instead of trusting advertiseOnDisconnect alone; start()
     // is idempotent, so the library's own restart right after this stays harmless.
@@ -62,6 +67,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
   void onMTUChange(uint16_t value, NimBLEConnInfo&) override { mtu = value; }
   void onAuthenticationComplete(NimBLEConnInfo& info) override {
+    Serial.printf("BLE auth encrypted=%d bonded=%d\n", int(info.isEncrypted()), int(info.isBonded()));
     secure = info.isEncrypted();
     if (!info.isEncrypted()) server->disconnect(info.getConnHandle());
   }
@@ -69,6 +75,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 class CommandCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo& info) override {
     if (!info.isEncrypted() || !secure.load() || !subscribed.load()) {
+      Serial.printf("BLE write rejected enc=%d secure=%d subscribed=%d\n",
+                    int(info.isEncrypted()), int(secure.load()), int(subscribed.load()));
       server->disconnect(info.getConnHandle()); return;
     }
     const auto value = characteristic->getValue();
@@ -82,9 +90,11 @@ class CommandCallbacks : public NimBLECharacteristicCallbacks {
 } commandCallbacks;
 class ResponseCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo&, uint16_t value) override {
+    Serial.printf("BLE subscribe cccd=0x%04x\n", unsigned(value));
     subscribed = (value & 2) != 0;
   }
   void onStatus(NimBLECharacteristic*, int code) override {
+    if (code != 0 && code != BLE_HS_EDONE) Serial.printf("BLE status code=%d\n", code);
     if (code == BLE_HS_EDONE) acknowledgment = 1;
     else if (code != 0) acknowledgment = -1;
   }

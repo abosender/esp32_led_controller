@@ -86,11 +86,13 @@ USB 序列埠保持連線時，可在 115200 baud 傳送 `?` 查詢唯讀 JSON �
 
 ## 初次使用
 
-新版 JSON API 需韌體 2.0.0 起（客戶版目前為 2.2.8，實體上限 72 顆，預設啟用 30 顆），燒錄後以 `GET /api/v1/info` 確認版本。既有單色設定會自動遷移；新配色與呼吸參數使用新 NVS key，詳細升降版行為見 [API 文件](api.md#nvs-與升級)。
+新版 JSON API 需韌體 2.0.0 起（客戶版目前為 2.2.9，實體上限 72 顆，預設啟用 30 顆），燒錄後以 `GET /api/v1/info` 確認版本。既有單色設定會自動遷移；新配色與呼吸參數使用新 NVS key，詳細升降版行為見 [API 文件](api.md#nvs-與升級)。
+
+2.2.9 起可用 Wi-Fi OTA 更新韌體（連上 `Xlightbox` 後開啟設定頁「韌體更新」，或 `curl -F firmware=@firmware.bin http://192.168.4.1/api/v1/ota`），外殼內不必再接 USB；分割區表沿用既有兩個 OTA 槽 `app0`／`app1`。2.2.8 及更早版本沒有 OTA 接收端，**第一次仍須 USB 燒入 2.2.9**，之後才能用 Wi-Fi 更新。上傳失敗會保留舊韌體繼續運作。2.2.9 起支援回滾：新映像重開後 10 秒內若未確認（crash／重開機）會自動退回上一槽；確認後才出現的問題仍需重新 OTA 或 USB 燒錄。詳見 [API 文件](api.md#wi-fi-ota-韌體更新)。
 
 BLE／Wi-Fi 同時控制需 2.1.0 起，保留原分割區與 state_v2。先前燒入的 2.0.0 不含 BLE；需更新後依 [BLE API](ble-api.md)配對。USB `?` 第三行可查版本及 BLE 初始化／連線／加密狀態。2.2.3 的 72 顆、MTU-517 分段與 v2～v5 NVS 遷移已於實機驗收，見 [驗證紀錄](validation.md)。
 
-2.2.0 起 effect 新增 native `flow`（`tail` 1～N，N=目前 `ledCount`；`curve` 五種）與 breathe `curve`；2.2.1 起尾巴預設 gamma 1.8（head 固定最亮），可用 `effect.gamma` 0.5～3.0 調整。2.2.2 為客戶 30 顆版本；2.2.3 起客戶版實體上限為 72 顆（`config::kLedCount=72`），實際燈數是執行期設定 `ledCount`（1～72，出廠預設 30，存於 NVS `led_count`；缺少或無效時回到 30，抹除 NVS 的板子也是 30 顆；可用 `POST /api/v1/state` 的 `{"ledCount":N}` 或 App 的 LEDs 控制調整），BLE 建議 MTU 517、單 frame 上限 512 bytes、完整訊息上限 4096 bytes，HTTP body 上限 4096 bytes；舊 MTU-247 用戶端仍可運作。App 偵測到 `effects` 含 `flow` 後會只送一次設定，由板子自行動畫。NVS 仍使用 `state_v2` key，v2／v3／v4（8 顆）與 v5（30 顆）舊資料會自動讀取並在下次保存時升為 237-byte v6（v2～v4 的 LED 8～71、v5 的 LED 30～71 補暖黃 `#FFAA46`）。
+2.2.0 起 effect 新增 native `flow`（`tail` 1～N，N=目前 `ledCount`；`curve` 五種）與 breathe `curve`；2.2.1 起尾巴預設 gamma 1.8（head 固定最亮），可用 `effect.gamma` 0.5～3.0 調整。2.2.2 為客戶 30 顆版本；2.2.3 起客戶版實體上限為 72 顆（`config::kLedCount=72`），實際燈數是執行期設定 `ledCount`（1～72，出廠預設 30，存於 NVS `led_count`；缺少或無效時回到 30，抹除 NVS 的板子也是 30 顆；可用 `POST /api/v1/state` 的 `{"ledCount":N}` 或 App 的 LEDs 控制調整），BLE 建議 MTU 517、單 frame 上限 512 bytes、完整訊息上限 4096 bytes，HTTP body 上限 4096 bytes；舊 MTU-247 用戶端仍可運作。App 偵測到 `effects` 含 `flow` 後會只送一次設定，由板子自行動畫。NVS 仍使用 `state_v2` key，v2／v3／v4（8 顆）與 v5（30 顆）舊資料會自動讀取並在下次保存時升為 237-byte v6（v2～v4 的 LED 8～71、v5 的 LED 30～71 補暖黃 `#FFAA46`）。2.2.9 新增 Wi-Fi OTA（`POST /api/v1/ota`，見上）。
 
 接回燈條與 5V 電源後，燈條預設暖黃 `#FFAA46`、亮度 45%。72 顆燈條請接專用 5V／5A 電源並與開發板共地，不要從開發板供電。手機連上有密碼的 `Xlightbox`，開啟彈出的設定頁；未彈出時在瀏覽器輸入 **http://192.168.4.1/**（明確使用 HTTP）。
 

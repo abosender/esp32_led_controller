@@ -2,11 +2,11 @@
 
 ESP32-C3 SuperMini firmware for driving up to 72 WS2812 RGB LEDs (30 active by default) over Wi-Fi AP (HTTP JSON API + offline Captive Portal) and encrypted BLE GATT.
 
-> Forked from [https://github.com/victorsue0891/Xlightbox](https://github.com/victorsue0891/Xlightbox) and enhanced for this repository (current release: `v2.2.8-c1`).
+> Forked from [https://github.com/victorsue0891/Xlightbox](https://github.com/victorsue0891/Xlightbox) and enhanced for this repository (current release: `v2.2.9-c1`).
 
 ![Control page](docs/images/control-page.png)
 
-## Key Features (v2.2.8-c1)
+## Key Features (v2.2.9-c1)
 
 - **LED Control:** Up to 72 physical WS2812 LEDs on `GPIO4` (through a 74AHCT125 level shifter); runtime-configurable `ledCount` (1–72, factory default `30`). Default color is warm white `#FFAA46` at 45% brightness.
 - **Effects:** Board-rendered `static`, `breathe`, and comet `flow` effects with configurable period (0.5–60 s), tail length (1–`ledCount`), curves (`linear`/`easeIn`/`easeOut`/`easeInOut`/`cosine`), and gamma (0.5–3.0, default `1.8`).
@@ -22,6 +22,10 @@ ESP32-C3 SuperMini firmware for driving up to 72 WS2812 RGB LEDs (30 active by d
   - **BOOT button (`GPIO9`) dual hold:**
     - Hold **3 s**: restore warm-white default (keeps `ledCount` and BLE bonds).
     - Hold **8 s**: **factory reset** — erases the entire NVS partition (settings, `ledCount`, and BLE bonds) and reboots to defaults (30 LEDs, `#FFAA46`, 45%).
+- **2.2.9 Additions:**
+  - **Wi-Fi OTA** — `POST /api/v1/ota` (multipart, file field `firmware`) streams the image into the inactive OTA slot (`app0`/`app1`, 1.25 MB each), verifies it and reboots ~0.5 s after the reply. Also available from the web page's "韌體更新" card, or `curl -F firmware=@firmware.bin http://192.168.4.1/api/v1/ota`; no USB needed once a board runs 2.2.9.
+  - **Rollback guard** — a freshly uploaded image boots in pending-verify, is confirmed 10 s after the AP is up, and a crash or reset inside that window makes the bootloader fall back to the previous slot. `GET /api/v1/info` reports `ota`, `otaPartition` (`app0`/`app1`) and `otaPending`; the page header shows firmware version and running slot.
+  - **BLE link fix for Linux/BlueZ hosts** — the firmware no longer sends its own connection parameter request in `onConnect`. With BlueZ 5.72 that request left the host silent after GATT discovery until the supervision timeout dropped the link (`reason 0x208`, seen on the client as `GATT Protocol Error: Unlikely Error`); Android and BlueZ 5.64 were unaffected. Measured on Ubuntu 24.04 / BlueZ 5.72 after the fix: 30/30 reconnects, connect p50 1.4 s, subscribe 0.27 s.
 
 ## Boot Sequence
 
@@ -56,11 +60,12 @@ Each iteration of `loop()` runs:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/v1/info` | Device info, `firmwareVersion`, `ledCount`, `maxLedCount`, `bonds` |
+| `GET` | `/api/v1/info` | Device info, `firmwareVersion`, `ledCount`, `maxLedCount`, `bonds`, `ota`, `otaPartition`, `otaPending` |
 | `GET` | `/api/v1/state` | Current light state, pixels, brightness, effect, and read-only `phaseMs` |
 | `POST` | `/api/v1/state` | Update `pixels`, `ledCount`, `on`, `brightness`, `effect`, `save` (`now`/`auto`/`none`) |
 | `POST` | `/api/v1/save` | Immediately flush pending state to NVS |
 | `POST` | `/api/v1/ble/reset` | Clear all BLE bonds and restart advertising (keeps light settings) |
+| `POST` | `/api/v1/ota` | Upload a firmware image (multipart, field `firmware`) to the inactive OTA slot; reboots on success, keeps the old image on failure |
 
 Example (`POST /api/v1/state`):
 

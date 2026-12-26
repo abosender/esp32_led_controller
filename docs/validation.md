@@ -239,6 +239,40 @@ ELF 符號大小可證明旗標生效：`riscv32-esp-elf-nm -S .pio/build/xlight
 
 可先用 8 台 central 依序配對，確認 `bonds` 由 1 遞增到 8；第 9 台配對失敗後仍為 8，且前 8 台重連不受影響。
 
+## 韌體 2.2.9：Wi-Fi OTA（`POST /api/v1/ota`）
+
+2.2.9 在既有 `app0`（subtype `ota_0`）／`app1`（subtype `ota_1`）分割區上新增 Wi-Fi OTA：`POST /api/v1/ota` 以 multipart 串流寫入未執行的 OTA 槽，`Update.end(true)` 驗證後切換開機槽，約 0.5 秒後由 `loop()` 重開機；設定頁新增「韌體更新」區塊，`GET /api/v1/info` 新增 `ota:true` 與 `otaPartition`。主機驗證（編譯、原生測試、韌體字串）已完成；實板已驗證上傳成功與開機槽切換（2026-12-26），其餘列仍待實板驗證。
+
+<!-- PENDING HARDWARE: 尚未在實板驗證（not yet verified on hardware）。 -->
+
+| 項目 | 操作與預期 | 結果 |
+|---|---|---|
+| OTA 上傳成功 | 2.2.9 板子上傳 `firmware.bin`（設定頁或 `curl -F firmware=@firmware.bin http://192.168.4.1/api/v1/ota`）：回 200 `{"apiVersion":1,"ota":true,"bytes":...,"reboot":true}`，裝置約 0.5 秒後重開機 | 部分驗證（2026-12-26）：USB 燒入 2.2.9 後執行上傳，裝置重開並改由另一個槽啟動（見下一列）；回應 JSON 未逐字記錄 |
+| 重開後版本更新 | 重開後 `GET /api/v1/info` 的 `firmwareVersion` 為新版本，`otaPartition` 由 `app0` 變為 `app1`（或反向），燈光設定與 BLE bond 保留 | 已驗證（2026-12-26，USB 燒錄於 `app0` 後執行 OTA）：`GET /api/v1/info` 回 `{"firmwareVersion":"2.2.9","ota":true,"otaPartition":"app1",…,"bonds":0}`，開機槽確實切換 |
+| 上傳中斷保留舊韌體 | 上傳到一半中斷連線／中止請求：回 4xx 或無回應，不重開機；重新連線後 `firmwareVersion` 仍為 2.2.x，燈光與 AP 正常 | 尚未在實板驗證（not yet verified on hardware） |
+| 寫入中斷電恢復 | 在寫入過程（進度中途）直接斷電再上電：開機仍由原本槽位啟動，`firmwareVersion` 仍為舊版 2.2.x，設定保留 | 尚未在實板驗證（not yet verified on hardware） |
+| 無檔案／過小映像拒絕 | 純 POST 無 multipart 檔、上傳 < 64 KB 檔案：回 400 `invalid_argument`，不重開機；GET `/api/v1/ota` 回 405 `Allow: POST` | 尚未在實板驗證（not yet verified on hardware） |
+
+上傳期間請保持供電。
+
+**回滾（2.2.9 起）**：新映像重開後為「待確認」，`GET /api/v1/info` 的 `otaPending` 為 `true`；10 秒後正常則變 `false` 並印 `OTA image confirmed; rollback cancelled`。若這 10 秒內重開機／crash，開機載入器會切回上一槽。
+
+| 項目 | 操作與預期 | 結果 |
+|---|---|---|
+| 新映像確認 | 2.2.9 OTA 成功重開：序列埠印 `OTA image pending verification; confirming in 10000 ms`，10 秒後印 `OTA image confirmed; rollback cancelled`，`otaPending` 由 `true` 變 `false` | 尚未在實板驗證（not yet verified on hardware） |
+| 未確認自動回滾 | 新映像在 10 秒內重開機（未確認）：下一次啟動回到上一槽，`otaPartition` 與 `firmwareVersion` 為舊值 | 尚未在實板驗證（not yet verified on hardware） |
+
+## 韌體 2.2.9：Ubuntu/BlueZ 的 BLE 連線修正
+
+`onConnect` 不再呼叫 `updateConnParams()`：BlueZ 5.72（Ubuntu 24.04、kernel 7.0、Apple BCM 控制器）在收到這個請求後，配對與 GATT discovery 完成就停止送封包，週邊在 supervision timeout 到期後以 `reason=0x208` 斷線，host 端看到 `GATT Protocol Error: Unlikely Error` 或 `failed to discover services, device disconnected`。把連線參數交給 central 後問題消失。序列埠新增 connect / auth / disconnect(reason) / subscribe / 拒絕寫入 的診斷行。
+
+| 項目 | 操作與預期 | 結果 |
+|---|---|---|
+| 配對後重連（30 次） | `tools/ble_bench.py --addr <MAC> --runs 30`：30/30 成功、connect ≤ 2000 ms、subscribe ≤ 500 ms、無重試／無重配對 | 已驗證（2026-12-26，home-mac Ubuntu 24.04 BlueZ 5.72）：30/30，connect p50 1400 ms / max 1600 ms，subscribe p50 266 ms / max 357 ms，單次 `get` wall p50 5.0 s / max 6.06 s |
+| 重新配對（10 次） | 每次先移除 host bond，再 `ledctl.py --scan info`：10/10 成功 | 已驗證：10/10，scan 8.1 s + pair 1.2 s，總計 16–18 s |
+| 殘留連線回收 | 另一個程序留著連線時跑 `ledctl.py --addr <MAC> get`：先 `releasing a stale link` 再連上 | 已驗證 |
+| 手機（Android）與 BlueZ 5.64 主機 | 不需改動，照常運作（原本就沒觸發） | 先前已驗證 |
+
 ## 完整手動驗收表
 
 目視確認燈珠是否全亮時，先切到 `static`（Solid）再截圖或觀察；`breathe`／`flow` 執行中可能剛好落在暗幀，容易被誤判為燈珠故障，Solid 也最快。

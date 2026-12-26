@@ -2,8 +2,10 @@
 #include <Adafruit_NeoPixel.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_ota_ops.h>
 #include <esp_wifi.h>
 #include <nvs_flash.h>
 #include "config.h"
@@ -25,6 +27,19 @@ bool storageReady = false, storageOk = false, networkReady = false;
 bool dirty = false, countDirty = false, resetArmed = false, factoryArmed = false;
 bool buttonDown = false, hasSavedState = false;
 bool autoSaveEnabled = true;
+// Wi-Fi OTA (POST /api/v1/ota): the multipart body streams into the inactive
+// OTA slot; the reboot runs from loop() so the JSON reply can flush first.
+constexpr uint32_t kOtaMinBytes = 64 * 1024;
+constexpr uint32_t kOtaRebootDelayMs = 500;
+bool otaActive = false, otaSawFile = false, otaDuplicate = false, otaTooSmall = false;
+bool otaFailed = false, otaComplete = false, otaRebootPending = false;
+uint32_t otaBytes = 0, otaRebootAt = 0;
+String otaError;
+// Rollback guard: true while this image is still waiting to be confirmed. The
+// bootloader reverts to the previous slot on any reset before the confirmation.
+bool otaVerifyPending = false;
+uint32_t otaVerifyAt = 0;
+bool otaConfirmFailLogged = false;
 uint32_t revision = 0, effectPhaseMs = 0, effectTick = 0, lastFrame = 0;
 uint32_t changedAt = 0, lastSaveAttempt = 0, lastNetworkAttempt = 0, buttonAt = 0;
 // Unpaired indicator (see unpairedBlink): cached bond count, refreshed at most
@@ -88,6 +103,7 @@ void applyState(const LightState &next, light::SavePolicy policy) {
   }
 }
 void animateLight() {
+  if (otaRebootPending) return; // Strip freezes while the reboot is scheduled.
   const uint32_t now = millis();
   const uint32_t elapsed = now - effectTick;
   effectTick = now;
@@ -232,6 +248,10 @@ void fillState(JsonObject document, int code = 200) {
 void fillInfo(JsonObject document) {
   document["apiVersion"] = 1; document["firmwareVersion"] = config::kFirmwareVersion;
   document["device"] = "Xlightbox"; document["deviceId"] = WiFi.softAPmacAddress();
+  document["ota"] = true;
+  const esp_partition_t *otaPartition = esp_ota_get_running_partition();
+  document["otaPartition"] = otaPartition ? otaPartition->label : "unknown";
+  document["otaPending"] = otaVerifyPending; // true until the 10 s health hold confirms the image
   document["ledCount"] = light::ledCount();
   document["maxLedCount"] = unsigned(light::kCount); document["maxOutput"] = config::kMaxOutput;
   document["maxRequestBytes"] = 4096; document["autoSaveMs"] = config::kAutoSaveMs;
@@ -378,6 +398,103 @@ void apiBleReset() {
   noCache();
   server.send(200, "application/json", "{\"apiVersion\":1,\"bleReset\":true}");
 }
+void resetOtaRequest() {
+  otaActive = false; otaSawFile = false; otaDuplicate = false; otaTooSmall = false;
+  otaFailed = false; otaComplete = false; otaBytes = 0; otaError = "";
+  // otaRebootPending/otaRebootAt stay set: a scheduled reboot outlives the request.
+}
+void sendOtaError(int code, const char *name, const char *message) {
+  DynamicJsonDocument document(512);
+  document["apiVersion"] = 1;
+  document["ota"] = false;
+  JsonObject error = document.createNestedObject("error");
+  error["code"] = name; error["message"] = message;
+  sendJson(document, code);
+}
+void otaUpload() {
+  // Non-multipart bodies take WebServer's raw path, which reuses the upload
+  // callback without an HTTPUpload object; ignore them so the finish handler
+  // reports the missing file part instead of dereferencing null.
+  if (!server.header("Content-Type").startsWith("multipart/")) return;
+  HTTPUpload &u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    if (otaSawFile || otaActive || otaRebootPending) {
+      otaDuplicate = true;
+      if (otaError.length() == 0) otaError = "Firmware update already in progress";
+      return;
+    }
+    resetOtaRequest();
+    otaSawFile = true;
+    otaActive = true;
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      otaFailed = true; otaActive = false;
+      otaError = Update.errorString();
+      Update.abort();
+    }
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (!otaActive || otaFailed || u.currentSize == 0) return;
+    if (Update.write(u.buf, u.currentSize) != u.currentSize) {
+      otaFailed = true; otaActive = false;
+      otaError = Update.errorString();
+      Update.abort();
+      return;
+    }
+    otaBytes += u.currentSize;
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (!otaActive || otaFailed) { otaActive = false; return; }
+    otaActive = false;
+    if (otaBytes < kOtaMinBytes) {
+      otaTooSmall = true;
+      Update.abort();
+      return;
+    }
+    if (!Update.end(true)) { // Verify the image before switching the boot slot.
+      otaFailed = true;
+      otaError = Update.errorString();
+      return;
+    }
+    otaComplete = true;
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    resetOtaRequest(); // The request is dead; the handler will not run.
+  }
+}
+void otaFinish() {
+  if (!otaSawFile) {
+    sendOtaError(400, "invalid_argument", "Send the image as a multipart file part");
+    resetOtaRequest();
+    return;
+  }
+  if (otaDuplicate) {
+    const String message = otaError.length() ? otaError : String("Firmware update already in progress");
+    sendOtaError(400, "invalid_argument", message.c_str());
+    resetOtaRequest();
+    return;
+  }
+  if (otaActive) { // A malformed part ended before UPLOAD_FILE_END.
+    Update.abort(); otaActive = false;
+    otaFailed = true;
+    if (otaError.length() == 0) otaError = "Upload incomplete";
+  }
+  if (otaTooSmall) {
+    sendOtaError(400, "invalid_argument", "Firmware image is smaller than 65536 bytes");
+    resetOtaRequest();
+    return;
+  }
+  if (!otaComplete || otaFailed) {
+    const String message = otaError.length() ? otaError : String(Update.errorString());
+    sendOtaError(422, "ota_failed", message.length() ? message.c_str() : "Firmware update failed");
+    resetOtaRequest();
+    return;
+  }
+  otaRebootPending = true;
+  otaRebootAt = millis() + kOtaRebootDelayMs;
+  StaticJsonDocument<128> document;
+  document["apiVersion"] = 1; document["ota"] = true;
+  document["bytes"] = otaBytes; document["reboot"] = true;
+  sendJson(document); // Flushed before loop() restarts the chip.
+  resetOtaRequest();
+}
 void wrongMethod(const char *allowed) {
   server.sendHeader("Allow", allowed);
   apiError(405, "method_not_allowed", "HTTP method is not supported on this resource");
@@ -410,6 +527,9 @@ void configureRoutes() {
   server.on("/api/v1/ble/reset", HTTP_ANY, []() {
     if (server.method() == HTTP_POST) apiBleReset(); else wrongMethod("POST");
   });
+  server.on("/api/v1/ota", HTTP_ANY, []() {
+    if (server.method() == HTTP_POST) otaFinish(); else wrongMethod("POST");
+  }, otaUpload);
   server.on("/favicon.ico", HTTP_GET, []() { server.send(204); });
   // Return a redirect, NOT the OS's internet-success response.
   const char *probes[] = {"/generate_204", "/gen_204", "/hotspot-detect.html",
@@ -542,6 +662,20 @@ void setup() {
   configureRoutes();
   WiFi.persistent(false);
   startNetwork();
+  // A fresh OTA image starts in ESP_OTA_IMG_PENDING_VERIFY. Hold for kOtaVerifyMs and
+  // then confirm, so a hardware fault just after the update still rolls back.
+  {
+    esp_ota_img_states_t runningState = ESP_OTA_IMG_UNDEFINED;
+    const esp_partition_t *runningPartition = esp_ota_get_running_partition();
+    if (runningPartition &&
+        esp_ota_get_state_partition(runningPartition, &runningState) == ESP_OK &&
+        runningState == ESP_OTA_IMG_PENDING_VERIFY) {
+      otaVerifyPending = true;
+      otaVerifyAt = millis() + config::kOtaVerifyMs;
+      Serial.printf("OTA image pending verification; confirming in %u ms\n",
+                    unsigned(config::kOtaVerifyMs));
+    }
+  }
   // begin() reports host/GATT readiness only; an advertising start failure is logged and
   // retried by keepAdvertising(), so it no longer looks like a dead BLE stack here.
   if (!lightble::begin()) Serial.println("BLE initialization failed; Wi-Fi remains available");
@@ -553,6 +687,21 @@ void loop() {
   lightble::keepAdvertising(millis());
   if (networkReady) { dns.processNextRequest(); server.handleClient(); }
   else if (uint32_t(millis() - lastNetworkAttempt) >= 5000) startNetwork();
+  if (otaVerifyPending && networkReady && int32_t(millis() - otaVerifyAt) >= 0) {
+    const esp_err_t rc = esp_ota_mark_app_valid_cancel_rollback();
+    if (rc == ESP_OK) {
+      otaVerifyPending = false;
+      Serial.println("OTA image confirmed; rollback cancelled");
+    } else if (!otaConfirmFailLogged) {
+      otaConfirmFailLogged = true;
+      Serial.printf("OTA confirm failed rc=%d; bootloader will roll back\n", int(rc));
+    }
+  }
+  if (otaRebootPending && int32_t(millis() - otaRebootAt) >= 0) {
+    Serial.println("OTA image staged, rebooting");
+    Serial.flush();
+    ESP.restart();
+  }
   checkResetButton();
   checkSerialStatus();
   const uint32_t now = millis();
